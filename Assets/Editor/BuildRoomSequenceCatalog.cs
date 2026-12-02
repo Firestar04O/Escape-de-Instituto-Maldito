@@ -13,7 +13,7 @@ internal static class BuildRoomSequenceCatalog
 
     private static readonly string[] OrderedRoomPaths =
     {
-        "Assets/Pruebas/Prefabs/Mapa_Salon1.prefab",
+        "Assets/Pruebas/Prefabs/Mapa_Salon 1.prefab",
         "Assets/Pruebas/Prefabs/Mapa_Salon2.prefab",
         "Assets/Pruebas/Prefabs/Mapa_Salon3.prefab",
         "Assets/Pruebas/Prefabs/Mapa_Cafeteria1.prefab",

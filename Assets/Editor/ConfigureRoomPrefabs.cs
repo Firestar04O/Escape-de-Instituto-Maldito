@@ -12,7 +12,7 @@ internal static class ConfigureRoomPrefabs
 
     private static readonly RoomEntry[] Rooms =
     {
-        new RoomEntry(Folder + "/Mapa_Salon1.prefab", "salon_1", RoomArchetype.Classroom),
+        new RoomEntry(Folder + "/Mapa_Salon 1.prefab", "salon_1", RoomArchetype.Classroom),
         new RoomEntry(Folder + "/Mapa_Salon2.prefab", "salon_2", RoomArchetype.Classroom),
         new RoomEntry(Folder + "/Mapa_Salon3.prefab", "salon_3", RoomArchetype.Classroom),
         new RoomEntry(Folder + "/Mapa_Cafeteria1.prefab", "cafeteria_1", RoomArchetype.Cafeteria),

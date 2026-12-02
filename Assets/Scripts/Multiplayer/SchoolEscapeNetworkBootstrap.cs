@@ -44,6 +44,9 @@ namespace SchoolEscape.Multiplayer
         public string LocalPlayerName { get; private set; } = "Jugador";
         public string HostPlayerName { get; private set; } = "Host";
         public string ClientPlayerName { get; private set; } = string.Empty;
+        public event Action<string, string> ChatMessageReceived;
+        private readonly Dictionary<ulong, float> lastChatMessageAt = new Dictionary<ulong, float>();
+
         public bool HostReady { get; private set; }
         public bool ClientReady { get; private set; }
         public bool LocalReady => IsHost ? HostReady : ClientReady;
@@ -55,6 +58,11 @@ namespace SchoolEscape.Multiplayer
         private const string EnemySnapshotMessage = "SchoolEscape.EnemySnapshot";
         private const string LobbyCommandMessage = "SchoolEscape.LobbyCommand";
         private const string LobbySnapshotMessage = "SchoolEscape.LobbySnapshot";
+        private const string ChatRequestMessage = "SchoolEscape.ChatRequest";
+        private const string ChatDeliveryMessage = "SchoolEscape.ChatDelivery";
+        private const int MaxChatCharacters = 120;
+        private const float ChatMessageCooldown = .5f;
+
         private const float EnemySnapshotInterval = 1f / 15f;
         private const int TransportPacketQueueSize = 512;
         private const RelayProtocol OnlineRelayProtocol = RelayProtocol.Default;
@@ -95,6 +103,7 @@ namespace SchoolEscape.Multiplayer
         private Task roomLockUpdate = Task.CompletedTask;
         private bool leavingOnlineSession;
         private static Task servicesInitialization;
+        private static Task unityServicesInitialization;
         private const string PlayerNameKey = "school_escape_player_name";
 
         public int RemoteEnemyCount => enemyVisuals.Count;
@@ -414,20 +423,35 @@ namespace SchoolEscape.Multiplayer
             return servicesInitialization;
         }
 
-        private static async Task InitializeServicesAsync()
+private static async Task InitializeServicesAsync()
+        {
+            await EnsureUnityServicesInitializedAsync();
+            if (!AuthenticationService.Instance.IsSignedIn)
+                await AuthenticationService.Instance.SignInAnonymouslyAsync();
+        }
+
+        public static Task EnsureServicesReadyAsync() => EnsureServicesAsync();
+
+public static Task EnsureUnityServicesInitializedAsync()
+        {
+            if (unityServicesInitialization == null || unityServicesInitialization.IsCompleted)
+                unityServicesInitialization = InitializeUnityServicesAsync();
+            return unityServicesInitialization;
+        }
+
+        private static async Task InitializeUnityServicesAsync()
         {
             string profile = BuildAuthenticationProfile();
             if (UnityServices.State == ServicesInitializationState.Uninitialized)
                 await UnityServices.InitializeAsync(new InitializationOptions().SetProfile(profile));
-            if (!AuthenticationService.Instance.IsSignedIn)
+
+            if (!AuthenticationService.Instance.IsSignedIn &&
+                AuthenticationService.Instance.Profile != profile)
             {
-                if (AuthenticationService.Instance.Profile != profile)
-                    AuthenticationService.Instance.SwitchProfile(profile);
-                await AuthenticationService.Instance.SignInAnonymouslyAsync();
+                AuthenticationService.Instance.SwitchProfile(profile);
             }
         }
 
-        public static Task EnsureServicesReadyAsync() => EnsureServicesAsync();
 
         private static string BuildAuthenticationProfile()
         {
@@ -712,24 +736,34 @@ namespace SchoolEscape.Multiplayer
             return false;
         }
 
-        private void RegisterLobbyHandlers()
+private void RegisterLobbyHandlers()
         {
             if (manager == null || !manager.IsListening) return;
             CustomMessagingManager messaging = manager.CustomMessagingManager;
             if (messaging == null || messaging == lobbyMessagingManager) return;
             UnregisterLobbyHandlers();
+
             if (manager.IsServer)
+            {
                 messaging.RegisterNamedMessageHandler(LobbyCommandMessage, OnLobbyCommand);
+                messaging.RegisterNamedMessageHandler(ChatRequestMessage, OnChatRequest);
+            }
             else
+            {
                 messaging.RegisterNamedMessageHandler(LobbySnapshotMessage, OnLobbySnapshot);
+                messaging.RegisterNamedMessageHandler(ChatDeliveryMessage, OnChatDelivery);
+            }
+
             lobbyMessagingManager = messaging;
         }
 
-        private void UnregisterLobbyHandlers()
+private void UnregisterLobbyHandlers()
         {
             if (lobbyMessagingManager == null) return;
             lobbyMessagingManager.UnregisterNamedMessageHandler(LobbyCommandMessage);
             lobbyMessagingManager.UnregisterNamedMessageHandler(LobbySnapshotMessage);
+            lobbyMessagingManager.UnregisterNamedMessageHandler(ChatRequestMessage);
+            lobbyMessagingManager.UnregisterNamedMessageHandler(ChatDeliveryMessage);
             lobbyMessagingManager = null;
         }
 
@@ -743,7 +777,94 @@ namespace SchoolEscape.Multiplayer
                 LobbyCommandMessage, NetworkManager.ServerClientId, writer, NetworkDelivery.ReliableSequenced);
         }
 
-        private void OnLobbyCommand(ulong senderId, FastBufferReader reader)
+        public bool SendChatMessage(string message)
+        {
+            string cleaned = SanitizeChatMessage(message);
+            if (cleaned.Length == 0 || manager == null || !manager.IsListening ||
+                manager.CustomMessagingManager == null)
+                return false;
+
+            float now = Time.unscaledTime;
+            ulong localClientId = manager.IsServer ? NetworkManager.ServerClientId : manager.LocalClientId;
+            if (lastChatMessageAt.TryGetValue(localClientId, out float lastSent) &&
+                now - lastSent < ChatMessageCooldown)
+                return false;
+            lastChatMessageAt[localClientId] = now;
+
+            if (manager.IsServer)
+            {
+                DeliverChatMessage(HostPlayerName, cleaned);
+            }
+            else
+            {
+                using FastBufferWriter writer = new FastBufferWriter(600, Allocator.Temp);
+                writer.WriteValueSafe(new FixedString512Bytes(cleaned));
+                manager.CustomMessagingManager.SendNamedMessage(
+                    ChatRequestMessage, NetworkManager.ServerClientId, writer, NetworkDelivery.ReliableSequenced);
+            }
+
+            return true;
+        }
+
+        private void OnChatRequest(ulong senderId, FastBufferReader reader)
+        {
+            if (manager == null || !manager.IsServer || !manager.IsListening ||
+                senderId == NetworkManager.ServerClientId ||
+                !manager.ConnectedClients.ContainsKey(senderId))
+                return;
+
+            reader.ReadValueSafe(out FixedString512Bytes payload);
+            string cleaned = SanitizeChatMessage(payload.ToString());
+            if (cleaned.Length == 0) return;
+
+            float now = Time.unscaledTime;
+            if (lastChatMessageAt.TryGetValue(senderId, out float lastSent) &&
+                now - lastSent < ChatMessageCooldown)
+                return;
+            lastChatMessageAt[senderId] = now;
+
+            string senderName = string.IsNullOrWhiteSpace(ClientPlayerName)
+                ? "Jugador 2"
+                : ClientPlayerName;
+            DeliverChatMessage(senderName, cleaned);
+        }
+
+        private void DeliverChatMessage(string senderName, string message)
+        {
+            if (manager == null || !manager.IsServer || manager.CustomMessagingManager == null) return;
+
+            foreach (ulong clientId in manager.ConnectedClientsIds)
+            {
+                if (clientId == NetworkManager.ServerClientId) continue;
+                using FastBufferWriter writer = new FastBufferWriter(700, Allocator.Temp);
+                writer.WriteValueSafe(new FixedString128Bytes(senderName ?? "Jugador"));
+                writer.WriteValueSafe(new FixedString512Bytes(message));
+                manager.CustomMessagingManager.SendNamedMessage(
+                    ChatDeliveryMessage, clientId, writer, NetworkDelivery.ReliableSequenced);
+            }
+
+            ChatMessageReceived?.Invoke(senderName ?? "Jugador", message);
+        }
+
+        private void OnChatDelivery(ulong senderId, FastBufferReader reader)
+        {
+            if (senderId != NetworkManager.ServerClientId) return;
+            reader.ReadValueSafe(out FixedString128Bytes senderName);
+            reader.ReadValueSafe(out FixedString512Bytes message);
+            ChatMessageReceived?.Invoke(senderName.ToString(), message.ToString());
+        }
+
+        private static string SanitizeChatMessage(string message)
+        {
+            if (string.IsNullOrWhiteSpace(message)) return string.Empty;
+            string cleaned = message.Trim().Replace('\r', ' ').Replace('\n', ' ');
+            if (cleaned.Length > MaxChatCharacters)
+                cleaned = cleaned.Substring(0, MaxChatCharacters);
+            return cleaned;
+        }
+
+        
+private void OnLobbyCommand(ulong senderId, FastBufferReader reader)
         {
             if (!manager.IsServer || senderId == NetworkManager.ServerClientId ||
                 !manager.ConnectedClients.ContainsKey(senderId)) return;

@@ -109,7 +109,7 @@ namespace SchoolEscape.Multiplayer
 
         private void Update()
         {
-            if (FriendsReady && !updatingPresence && Time.unscaledTime >= nextPresenceUpdate)
+            if (FriendsReady && AuthenticationService.Instance.IsSignedIn && !updatingPresence && Time.unscaledTime >= nextPresenceUpdate)
             {
                 nextPresenceUpdate = Time.unscaledTime + 2f;
                 var bootstrap = SchoolEscapeNetworkBootstrap.Instance;
@@ -495,11 +495,27 @@ namespace SchoolEscape.Multiplayer
                 participants.AddRange(channelParticipants);
         }
 
-        public string IncomingFriendRequestId()
+public string IncomingFriendRequestId()
         {
-            if (!FriendsReady || FriendsService.Instance.IncomingFriendRequests.Count == 0) return string.Empty;
-            return FriendsService.Instance.IncomingFriendRequests[0].Member?.Id ?? string.Empty;
+            // SignOut invalida FriendsService aunque el objeto social siga vivo.
+            if (!FriendsReady || !AuthenticationService.Instance.IsSignedIn)
+                return string.Empty;
+
+            return FriendsService.Instance.IncomingFriendRequests.Count == 0
+                ? string.Empty
+                : FriendsService.Instance.IncomingFriendRequests[0].Member?.Id ?? string.Empty;
         }
+
+public void ResetFriendsForSignedOutUser()
+        {
+            FriendsReady = false;
+            FriendsStatus = "Amigos: inicia sesión para usar esta función";
+            friends.Clear();
+            friendsConnection = null;
+            publishedPresence = null;
+            NotifyChanged();
+        }
+
 
         private static GameObject FindLocalVoiceAnchor()
         {

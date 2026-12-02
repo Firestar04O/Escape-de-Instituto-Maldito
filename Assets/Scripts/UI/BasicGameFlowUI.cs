@@ -32,8 +32,22 @@ namespace SchoolEscape.UI
         private Text playStatus, playName;
         private Button quickButton;
         private Button lobbyFriendsButton;
+        private GameObject chatPanel;
+        private Button chatOpenButton;
+        private InputField chatInput;
+        private Text chatHistoryText, chatStatusText;
+        private SchoolEscapeNetworkBootstrap chatBootstrap;
+        private readonly List<string> chatLines = new List<string>();
+        private const int MaxVisibleChatLines = 10;
+
         private CancellationTokenSource quickSearch;
-        private bool soloPlaying, soloStarting;
+        
+        private GoogleLogin googleLogin;
+        private GameObject loginPanel;
+        private Text loginStatus;
+        private Button loginGoogleButton, loginIncognitoButton;
+        private bool loginStarting;
+private bool soloPlaying, soloStarting;
         private int playMode;
         private Text modeLabel;
         private static readonly string[] Modes = { "PARTIDA RÁPIDA", "CON AMIGOS", "JUGAR SOLO" };
@@ -56,28 +70,87 @@ namespace SchoolEscape.UI
             root.AddComponent<BasicGameFlowUI>().session = gameSession;
         }
 
-        private void Start()
+private void Start()
         {
-            if (transform.Find("03 - Lobby") != null) BindPrefabUi();
-            else BuildUi();
+            if (transform.Find("03 - Lobby") != null)
+            {
+                if (!HasCompletePrefabUi())
+                {
+                    Debug.LogWarning("[SchoolEscape] El prefab del menú está incompleto; usaré una copia nueva generada desde el código.");
+                    GameObject replacementRoot = new GameObject("School Escape UI - Canvas editable");
+                    replacementRoot.AddComponent<BasicGameFlowUI>().session = session;
+                    enabled = false;
+                    Destroy(gameObject);
+                    return;
+                }
+
+                BindPrefabUi();
+            }
+            else
+            {
+                BuildUi();
+            }
+
             lobbyPlayers.raycastTarget = false;
             lobbyStatus.raycastTarget = false;
             readyLabel.raycastTarget = false;
             confirmedPlayerName = SchoolEscapeNetworkBootstrap.LoadSavedPlayerName();
             nameInput.text = confirmedPlayerName;
             BuildPlayCenter();
+            BuildChatUi();
+            SetupGoogleLogin();
             SchoolEscapeSocialUI.EnsureFor(transform, friendsPanel, OpenLobby, () =>
                 OpenPanel(SchoolEscapeNetworkBootstrap.Instance?.IsOnlineSession == true ? lobbyPanel : playPanel));
             WireButton(mainPanel, "Botón - JUGAR", OpenPlayCenter);
             WireButton(connectionPanel, "Botón - VOLVER", () => OpenPanel(playPanel));
-            ShowMainMenu();
+            ShowLoginPanel();
         }
+
+private bool HasCompletePrefabUi()
+        {
+            Transform login = transform.Find("00 - Inicio de sesión");
+            Transform main = transform.Find("01 - Menú principal");
+            Transform connection = transform.Find("02 - Crear o unirse");
+            Transform lobby = transform.Find("03 - Lobby");
+            Transform solo = transform.Find("04 - Confirmar solitario");
+            Transform help = transform.Find("05 - Cómo jugar");
+            Transform credits = transform.Find("06 - Créditos");
+            Transform result = transform.Find("07 - Resultado");
+            Transform announcement = transform.Find("Anuncio sincronizado");
+
+            if (login == null || main == null || connection == null || lobby == null || solo == null ||
+                help == null || credits == null || result == null || announcement == null ||
+                announcement.Find("Texto") == null)
+                return false;
+
+            Button ready = FindComponent<Button>(lobby.gameObject, "Botón - LISTO");
+            return FindComponent<Text>(login.gameObject, "Estado - Inicio de sesión") != null &&
+                   FindComponent<Button>(login.gameObject, "Botón - INICIAR SESIÓN CON GOOGLE") != null &&
+                   FindComponent<Button>(login.gameObject, "Botón - INICIAR SESIÓN DE INCÓGNITO") != null &&
+                   FindComponent<Button>(main.gameObject, "Botón - CERRAR SESIÓN") != null &&
+                   FindComponent<InputField>(connection.gameObject, "Campo - CÓDIGO DE SALA") != null &&
+                   FindComponent<Text>(connection.gameObject, "Texto - Sin conexión") != null &&
+                   FindComponent<InputField>(lobby.gameObject, "Campo - NOMBRE") != null &&
+                   FindComponent<Text>(lobby.gameObject, "Lobby - Código") != null &&
+                   FindComponent<Text>(lobby.gameObject, "Lobby - Jugadores") != null &&
+                   FindComponent<Text>(lobby.gameObject, "Lobby - Estado") != null &&
+                   ready != null && ready.GetComponentInChildren<Text>() != null &&
+                   FindComponent<Text>(result.gameObject, "Resultado - Título") != null &&
+                   FindComponent<Text>(result.gameObject, "Resultado - Cuerpo") != null &&
+                   FindComponent<Text>(result.gameObject, "Resultado - Estado") != null &&
+                   FindComponent<Button>(result.gameObject, "Botón - VOLVER A INTENTAR") != null &&
+                   FindComponent<Button>(result.gameObject, "Botón - SALIR AL LOBBY") != null;
+        }
+
 
         private void Update()
         {
             SchoolEscapeNetworkBootstrap bootstrap = SchoolEscapeNetworkBootstrap.Instance;
+            UpdateChat(bootstrap);
             quickButton.interactable = quickSearch != null || (!soloStarting && (bootstrap == null || !bootstrap.IsConnecting));
-            playName.text = confirmedPlayerName;
+            
+            
+playName.text = confirmedPlayerName;
             if (soloPlaying && !resultShown && session != null && session.DisplayMatchResult != PrototypeMatchResult.InProgress)
                 ShowResult(session.DisplayMatchResult, null);
             if (networkStatus != null && bootstrap != null) networkStatus.text = bootstrap.Status;
@@ -86,6 +159,7 @@ namespace SchoolEscape.UI
 
             if (bootstrap != null && !previousGameplayActive && bootstrap.GameplayActive)
             {
+                CloseChat();
                 CloseAllPanels();
                 if (session != null && session.MobileHud != null) session.MobileHud.gameObject.SetActive(true);
                 Time.timeScale = 1f;
@@ -115,15 +189,17 @@ namespace SchoolEscape.UI
             if (result != PrototypeMatchResult.InProgress) ShowResult(result, bootstrap);
         }
 
-        private void OnDestroy()
+private void OnDestroy()
         {
             quickSearch?.Cancel();
+            if (chatBootstrap != null)
+                chatBootstrap.ChatMessageReceived -= OnChatMessageReceived;
             HasAnnouncementPresenter = false;
             IsMenuVisible = false;
             if (Time.timeScale == 0f) Time.timeScale = 1f;
         }
 
-        private void BuildUi()
+private void BuildUi()
         {
             EnsureEventSystem();
             Canvas canvas = gameObject.AddComponent<Canvas>();
@@ -134,7 +210,11 @@ namespace SchoolEscape.UI
             scaler.referenceResolution = new Vector2(1920f, 1080f);
             scaler.matchWidthOrHeight = .5f;
             gameObject.AddComponent<GraphicRaycaster>();
+            googleLogin = GetComponent<GoogleLogin>();
+            if (googleLogin == null) googleLogin = gameObject.AddComponent<GoogleLogin>();
+
             BuildAnnouncement();
+            loginPanel = CreatePanel("00 - Inicio de sesión");
             mainPanel = CreatePanel("01 - Menú principal");
             connectionPanel = CreatePanel("02 - Crear o unirse");
             lobbyPanel = CreatePanel("03 - Lobby");
@@ -142,11 +222,60 @@ namespace SchoolEscape.UI
             helpPanel = CreatePanel("05 - Cómo jugar");
             creditsPanel = CreatePanel("06 - Créditos");
             resultPanel = CreatePanel("07 - Resultado");
-            BuildMainPanel(); BuildConnectionPanel(); BuildLobbyPanel(); BuildSoloConfirmPanel();
-            BuildHelpPanel(); BuildCreditsPanel(); BuildResultPanel();
+            BuildLoginPanel();
+            BuildMainPanel();
+            BuildConnectionPanel();
+            BuildLobbyPanel();
+            BuildSoloConfirmPanel();
+            BuildHelpPanel();
+            BuildCreditsPanel();
+            BuildResultPanel();
         }
 
-        private void BuildMainPanel()
+private void BuildLoginPanel()
+        {
+            CreateText(
+                loginPanel.transform,
+                "ESCAPE DEL\nINSTITUTO MALDITO",
+                48,
+                FontStyle.Bold,
+                new Vector2(0, 185),
+                new Vector2(850, 140));
+            CreateText(
+                loginPanel.transform,
+                "Elige cómo quieres entrar al juego",
+                25,
+                FontStyle.Normal,
+                new Vector2(0, 75),
+                new Vector2(820, 50),
+                Muted);
+
+            CreateButton(
+                loginPanel.transform,
+                "INICIAR SESIÓN CON GOOGLE",
+                new Vector2(0, -5),
+                Primary,
+                BeginGoogleLogin);
+            CreateButton(
+                loginPanel.transform,
+                "INICIAR SESIÓN DE INCÓGNITO",
+                new Vector2(0, -90),
+                Secondary,
+                BeginIncognitoLogin);
+
+            loginStatus = CreateText(
+                loginPanel.transform,
+                "Incógnito significa entrar como invitado, sin vincular Google.",
+                18,
+                FontStyle.Normal,
+                new Vector2(0, -175),
+                new Vector2(820, 55),
+                Muted);
+            loginStatus.gameObject.name = "Estado - Inicio de sesión";
+        }
+
+
+private void BuildMainPanel()
         {
             CreateText(mainPanel.transform, "ESCAPE DEL\nINSTITUTO MALDITO", 54, FontStyle.Bold, new Vector2(0, 215), new Vector2(850, 160));
             CreateText(mainPanel.transform, "PROTOTIPO MVP", 20, FontStyle.Bold, new Vector2(0, 120), new Vector2(500, 40), Muted);
@@ -154,6 +283,7 @@ namespace SchoolEscape.UI
             CreateButton(mainPanel.transform, "CÓMO JUGAR", new Vector2(0, -35), Secondary, () => OpenPanel(helpPanel));
             CreateButton(mainPanel.transform, "CRÉDITOS", new Vector2(0, -115), Secondary, () => OpenPanel(creditsPanel));
             CreateButton(mainPanel.transform, "SALIR", new Vector2(0, -195), Secondary, QuitGame);
+            CreateButton(mainPanel.transform, "CERRAR SESIÓN", new Vector2(0, -275), Secondary, LogoutFromGoogle);
         }
 
         private void BuildConnectionPanel()
@@ -193,6 +323,102 @@ namespace SchoolEscape.UI
                 if (quickSearch == null) ShowMainMenu();
             }, new Vector2(260, 52));
         }
+
+private void SetupGoogleLogin()
+        {
+            googleLogin = GetComponent<GoogleLogin>();
+            if (googleLogin == null) googleLogin = gameObject.AddComponent<GoogleLogin>();
+
+            loginStatus = FindComponent<Text>(loginPanel, "Estado - Inicio de sesión");
+            loginGoogleButton = FindComponent<Button>(loginPanel, "Botón - INICIAR SESIÓN CON GOOGLE");
+            loginIncognitoButton = FindComponent<Button>(loginPanel, "Botón - INICIAR SESIÓN DE INCÓGNITO");
+
+            if (loginGoogleButton != null)
+            {
+                loginGoogleButton.onClick.RemoveAllListeners();
+                loginGoogleButton.onClick.AddListener(BeginGoogleLogin);
+            }
+
+            if (loginIncognitoButton != null)
+            {
+                loginIncognitoButton.onClick.RemoveAllListeners();
+                loginIncognitoButton.onClick.AddListener(BeginIncognitoLogin);
+            }
+
+            SetLoginButtonsInteractable(true);
+        }
+
+private async void BeginGoogleLogin()
+        {
+            if (loginStarting || googleLogin == null) return;
+
+            loginStarting = true;
+            SetLoginButtonsInteractable(false);
+            if (loginStatus != null)
+                loginStatus.text = "Abriendo Unity. En la página, elige Google.";
+
+            bool success = false;
+            try
+            {
+                success = await googleLogin.IniciarSesionAsync();
+                if (success) OpenPanel(mainPanel);
+                else if (loginStatus != null) loginStatus.text = googleLogin.Status;
+            }
+            catch (System.Exception error)
+            {
+                if (loginStatus != null)
+                    loginStatus.text = "No se pudo iniciar sesión. Vuelve a intentarlo.";
+                Debug.LogError("[SchoolEscape] Inicio de sesión Google: " + error);
+            }
+            finally
+            {
+                if (this != null)
+                {
+                    loginStarting = false;
+                    SetLoginButtonsInteractable(true);
+                }
+            }
+        }
+
+private async void BeginIncognitoLogin()
+        {
+            if (loginStarting) return;
+
+            loginStarting = true;
+            SetLoginButtonsInteractable(false);
+            if (loginStatus != null)
+                loginStatus.text = "Entrando como invitado...";
+
+            try
+            {
+                await SchoolEscapeNetworkBootstrap.EnsureServicesReadyAsync();
+                if (this != null) OpenPanel(mainPanel);
+            }
+            catch (System.Exception error)
+            {
+                if (loginStatus != null)
+                    loginStatus.text = "No se pudo entrar como invitado. Revisa tu conexión.";
+                Debug.LogError("[SchoolEscape] Inicio de sesión de invitado: " + error);
+            }
+            finally
+            {
+                if (this != null)
+                {
+                    loginStarting = false;
+                    SetLoginButtonsInteractable(true);
+                }
+            }
+        }
+
+private void SetLoginButtonsInteractable(bool value)
+        {
+            if (loginGoogleButton != null) loginGoogleButton.interactable = value;
+            if (loginIncognitoButton != null) loginIncognitoButton.interactable = value;
+        }
+
+
+
+
 
         private void ChangeMode(int direction)
         {
@@ -271,6 +497,129 @@ namespace SchoolEscape.UI
             CreateButton(lobbyPanel.transform, "ABANDONAR", new Vector2(0, -250), Secondary, LeaveRoom);
         }
 
+private void BuildChatUi()
+        {
+            chatPanel = CreatePanel("08 - Chat de texto");
+            panels.Remove(chatPanel);
+            Image backdrop = chatPanel.GetComponent<Image>();
+            backdrop.color = new Color(0f, 0f, 0f, 0f);
+            backdrop.raycastTarget = false;
+
+            Transform card = chatPanel.transform.Find("Tarjeta editable");
+            card.GetComponent<RectTransform>().sizeDelta = new Vector2(980f, 760f);
+            card.GetComponent<Image>().color = Surface;
+
+            CreateText(chatPanel.transform, "CHAT DE SALA", 32, FontStyle.Bold,
+                new Vector2(0, 325), new Vector2(650, 55));
+            chatHistoryText = CreateText(chatPanel.transform, "Aún no hay mensajes.", 22,
+                FontStyle.Normal, new Vector2(0, 200), new Vector2(850, 230));
+            chatHistoryText.alignment = TextAnchor.UpperLeft;
+            chatHistoryText.horizontalOverflow = HorizontalWrapMode.Wrap;
+            chatHistoryText.verticalOverflow = VerticalWrapMode.Truncate;
+            chatHistoryText.supportRichText = false;
+            chatHistoryText.resizeTextForBestFit = true;
+            chatHistoryText.resizeTextMinSize = 17;
+            chatHistoryText.resizeTextMaxSize = 22;
+
+            // Se ubica más arriba para que el teclado de Android no tape el campo.
+            chatInput = CreateInputField(chatPanel.transform, string.Empty, "MENSAJE", new Vector2(-125, 100));
+            chatInput.characterLimit = 120;
+            chatInput.lineType = InputField.LineType.SingleLine;
+            chatInput.GetComponent<RectTransform>().sizeDelta = new Vector2(600, 68);
+            chatStatusText = CreateText(chatPanel.transform, "Máximo 120 caracteres.", 16,
+                FontStyle.Normal, new Vector2(0, 35), new Vector2(720, 42), Muted);
+
+            CreateButton(chatPanel.transform, "ENVIAR", new Vector2(320, 100), Primary,
+                SendChatFromInput, new Vector2(190, 68));
+            CreateButton(chatPanel.transform, "CERRAR", new Vector2(375, 325), Secondary,
+                CloseChat, new Vector2(150, 58));
+
+            GameObject buttonObject = new GameObject(
+                "Botón - ABRIR CHAT", typeof(RectTransform), typeof(Image), typeof(Button));
+            buttonObject.transform.SetParent(transform, false);
+            RectTransform buttonRect = buttonObject.GetComponent<RectTransform>();
+            buttonRect.anchorMin = buttonRect.anchorMax = new Vector2(1f, 1f);
+            buttonRect.pivot = new Vector2(1f, 1f);
+            buttonRect.anchoredPosition = new Vector2(-28f, -32f);
+            buttonRect.sizeDelta = new Vector2(178f, 68f);
+            buttonObject.GetComponent<Image>().color = Primary;
+            chatOpenButton = buttonObject.GetComponent<Button>();
+            chatOpenButton.onClick.AddListener(ToggleChat);
+
+            Text buttonLabel = CreateRawText(buttonObject.transform, "Etiqueta", 22, FontStyle.Bold, TextAnchor.MiddleCenter);
+            buttonLabel.text = "CHAT";
+            buttonLabel.rectTransform.anchorMin = Vector2.zero;
+            buttonLabel.rectTransform.anchorMax = Vector2.one;
+            buttonLabel.rectTransform.offsetMin = buttonLabel.rectTransform.offsetMax = Vector2.zero;
+            chatPanel.SetActive(false);
+        }
+
+private void ToggleChat()
+        {
+            if (chatPanel == null) return;
+
+            if (chatPanel.activeSelf)
+            {
+                CloseChat();
+                return;
+            }
+
+            chatPanel.SetActive(true);
+            if (chatStatusText != null)
+                chatStatusText.text = "Los mensajes se comparten con los jugadores de esta sala.";
+        }
+
+        private void CloseChat()
+        {
+            if (chatPanel != null) chatPanel.SetActive(false);
+            if (chatInput != null) chatInput.DeactivateInputField();
+        }
+
+        private void SendChatFromInput()
+        {
+            if (chatInput == null) return;
+            string message = chatInput.text;
+            bool sent = chatBootstrap != null && chatBootstrap.SendChatMessage(message);
+            if (!sent)
+            {
+                chatStatusText.text = "No se pudo enviar. Espera un momento y prueba de nuevo.";
+                return;
+            }
+
+            chatInput.SetTextWithoutNotify(string.Empty);
+            chatInput.DeactivateInputField();
+            chatStatusText.text = string.Empty;
+        }
+
+        private void UpdateChat(SchoolEscapeNetworkBootstrap bootstrap)
+        {
+            if (chatBootstrap != bootstrap)
+            {
+                if (chatBootstrap != null)
+                    chatBootstrap.ChatMessageReceived -= OnChatMessageReceived;
+                chatBootstrap = bootstrap;
+                if (chatBootstrap != null)
+                    chatBootstrap.ChatMessageReceived += OnChatMessageReceived;
+            }
+
+            bool available = bootstrap != null && bootstrap.IsListening && !resultShown;
+            if (chatOpenButton != null)
+                chatOpenButton.gameObject.SetActive(available);
+            if (!available && chatPanel != null && chatPanel.activeSelf)
+                CloseChat();
+        }
+
+        private void OnChatMessageReceived(string senderName, string message)
+        {
+            if (chatLines.Count >= MaxVisibleChatLines)
+                chatLines.RemoveAt(0);
+            chatLines.Add(senderName + ": " + message);
+            if (chatHistoryText != null)
+                chatHistoryText.text = string.Join("\n", chatLines);
+            if (chatStatusText != null)
+                chatStatusText.text = string.Empty;
+        }
+
         private void BuildSoloConfirmPanel()
         {
             CreateText(soloConfirmPanel.transform, "PARTIDA SOLITARIA", 44, FontStyle.Bold, new Vector2(0, 150), new Vector2(760, 70));
@@ -319,9 +668,10 @@ namespace SchoolEscape.UI
             announcementPanel.SetActive(false); HasAnnouncementPresenter = true;
         }
 
-        private void BindPrefabUi()
+private void BindPrefabUi()
         {
             EnsureEventSystem();
+            loginPanel = transform.Find("00 - Inicio de sesión").gameObject;
             mainPanel = transform.Find("01 - Menú principal").gameObject;
             connectionPanel = transform.Find("02 - Crear o unirse").gameObject;
             lobbyPanel = transform.Find("03 - Lobby").gameObject;
@@ -330,7 +680,7 @@ namespace SchoolEscape.UI
             creditsPanel = transform.Find("06 - Créditos").gameObject;
             resultPanel = transform.Find("07 - Resultado").gameObject;
             panels.Clear();
-            panels.AddRange(new[] { mainPanel, connectionPanel, lobbyPanel, soloConfirmPanel, helpPanel, creditsPanel, resultPanel });
+            panels.AddRange(new[] { loginPanel, mainPanel, connectionPanel, lobbyPanel, soloConfirmPanel, helpPanel, creditsPanel, resultPanel });
             announcementPanel = transform.Find("Anuncio sincronizado").gameObject;
             announcementText = announcementPanel.transform.Find("Texto").GetComponent<Text>();
             HasAnnouncementPresenter = true;
@@ -353,6 +703,7 @@ namespace SchoolEscape.UI
             WireButton(mainPanel, "Botón - CÓMO JUGAR", () => OpenPanel(helpPanel));
             WireButton(mainPanel, "Botón - CRÉDITOS", () => OpenPanel(creditsPanel));
             WireButton(mainPanel, "Botón - SALIR", QuitGame);
+            WireButton(mainPanel, "Botón - CERRAR SESIÓN", LogoutFromGoogle);
             WireButton(connectionPanel, "Botón - CREAR SALA", CreateRoom);
             WireButton(connectionPanel, "Botón - UNIRSE", JoinRoom);
             WireButton(connectionPanel, "Botón - VOLVER", ShowMainMenu);
@@ -571,5 +922,33 @@ namespace SchoolEscape.UI
             if (FindFirstObjectByType<EventSystem>() != null) return;
             new GameObject("EventSystem", typeof(EventSystem), typeof(InputSystemUIInputModule)).transform.SetAsFirstSibling();
         }
-    }
+    
+
+private void ShowLoginPanel()
+        {
+            Time.timeScale = 0f;
+            OpenPanel(loginPanel);
+        }
+
+private void LogoutFromGoogle()
+        {
+            try
+            {
+                if (googleLogin != null)
+                    googleLogin.CerrarSesion();
+
+                if (loginStatus != null)
+                    loginStatus.text = "Sesión cerrada. Elige cómo quieres entrar.";
+
+                ShowLoginPanel();
+            }
+            catch (System.Exception error)
+            {
+                if (loginStatus != null)
+                    loginStatus.text = "No se pudo cerrar sesión. Vuelve a intentarlo.";
+                Debug.LogError("[SchoolEscape] Cerrar sesión: " + error);
+            }
+        }
+
+}
 }
